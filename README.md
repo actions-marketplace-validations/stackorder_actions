@@ -416,7 +416,9 @@ A saved plan stores the value of every variable that is not ephemeral. The `plan
 
 ## Actions
 
-The composite actions contain no logic beyond passing inputs to the CLI, so any of them can be replaced by a direct `run: stackorder …` step. They expect `stackorder` on `PATH` (from [`setup`](#setup)); inputs are passed through environment variables, never interpolated into scripts.
+Apart from `drift`, the composite actions contain no logic beyond passing inputs to the CLI, so `resolve`, `plan` and `apply` can be replaced by a direct `run: exec stackorder …` step. `drift` also turns exit code 2 into a passing step with the `exit-code` output, which a direct `exec` cannot do, so a step replacing it has to run the CLI and forward the signal as [`drift/action.yml`](drift/action.yml) does. They expect `stackorder` on `PATH` (from [`setup`](#setup)); inputs are passed through environment variables, never interpolated into scripts.
+
+When a job on a Linux or macOS runner is cancelled, the runner sends `SIGINT` to the step's process, `SIGTERM` 7.5 s later, and kills it about 10 s after the first signal. The step's shell does not pass a signal on to a command it is waiting for, so `plan` and `apply` `exec` the CLI, making it the step's process, and `drift`, which needs the exit code afterwards, runs it in the background and forwards either signal to it as `SIGTERM`. The CLI then interrupts Terraform or OpenTofu so it can release the state lock. The `stackorder` release after v0.6.0 kills the tool 5 s later and reports the result within 3 s, inside the runner's window; v0.6.0 and earlier wait up to 2 minutes for the tool, so the runner can kill the job first. Either way, if the tool is killed before it exits, by the CLI or with the job by the runner, the state lock may still be held, so check it before the next run of the stack, and a tool still running when the runner kills the job also leaves the result unreported, so do not cancel an apply in progress; see [Cancelling a job](https://docs.stackorder.io/reference/cli#cancel). A direct `run:` step needs `exec` for the same reason. On a Windows runner the CLI cannot interrupt the tool and kills it at once, so a cancelled job there can leave the state lock held.
 
 ### setup
 
@@ -558,7 +560,7 @@ npm run build       # bundle setup/dist/index.js
 npm run check-dist  # build, then fail if setup/dist differs from the commit
 ```
 
-Rebuild and commit `setup/dist` with every change to `setup/src` or the dependencies. CI runs the checks above, `actionlint` over the workflows (including copies of the reusable workflows pointed at the local actions, so their inputs are checked against the metadata in this repository), a smoke test that `./` and `./setup` fail clearly for a release that does not exist, a run of the composite actions against a stub CLI in [`test/stackorder-stub.sh`](test/stackorder-stub.sh), and a check that `drift` passes on exit codes 0 and 2 and fails on 1 and 3.
+Rebuild and commit `setup/dist` with every change to `setup/src` or the dependencies. CI runs the checks above, `actionlint` over the workflows (including copies of the reusable workflows pointed at the local actions, so their inputs are checked against the metadata in this repository), a smoke test that `./` and `./setup` fail clearly for a release that does not exist, a run of the composite actions against a stub CLI in [`test/stackorder-stub.sh`](test/stackorder-stub.sh), and a check that `drift` passes on exit codes 0 and 2 and fails on 1 and 3. `test/actions.test.ts` also runs the `plan`, `apply` and `drift` steps with bash against a stub CLI and interrupts them, to check that the stub receives the signal and that the step waits for it to finish and keeps its exit code.
 
 ## Repositories
 

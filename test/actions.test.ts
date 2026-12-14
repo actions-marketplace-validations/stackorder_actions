@@ -1,8 +1,15 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
+
+interface CompositeStep {
+  id?: string;
+  run?: string;
+}
 
 interface ActionMetadata {
   name?: string;
@@ -17,6 +24,7 @@ interface ActionMetadata {
   runs?: {
     using?: string;
     main?: string;
+    steps?: CompositeStep[];
   };
 }
 
@@ -52,4 +60,207 @@ describe('root action.yml', () => {
     expect(rootMain).toBe(setupMain);
     expect(existsSync(rootMain)).toBe(true);
   });
+});
+
+const posixSignals = process.platform !== 'win32';
+
+const signalStub = `#!/usr/bin/env bash
+stop() { echo "$1" >> "$SIGNAL_LOG"; sleep 0.5; echo done >> "$SIGNAL_LOG"; exit "$2"; }
+trap 'stop INT 130' INT
+trap 'stop TERM 143' TERM
+: > "$READY_FILE"
+for _ in $(seq 1 30); do sleep 0.1; done
+echo none >> "$SIGNAL_LOG"
+exit 0
+`;
+
+interface StepFixture {
+  dir: string;
+  script: string;
+  env: NodeJS.ProcessEnv;
+  signalLog: string;
+  readyFile: string;
+  output: string;
+}
+
+function stepFixture(action: string, stub: string): StepFixture {
+  const step = readAction(`${action}/action.yml`).runs?.steps?.find((candidate) => candidate.id === action);
+  if (step?.run === undefined) {
+    throw new Error(`${action}/action.yml has no run step with id ${action}`);
+  }
+  const dir = mkdtempSync(join(tmpdir(), `stackorder-${action}-`));
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'stackorder'), stub);
+  chmodSync(join(bin, 'stackorder'), 0o755);
+  const script = join(dir, 'step.sh');
+  writeFileSync(script, step.run);
+  const output = join(dir, 'output');
+  writeFileSync(output, '');
+  const signalLog = join(dir, 'signals');
+  const readyFile = join(dir, 'ready');
+  return {
+    dir,
+    script,
+    signalLog,
+    readyFile,
+    output,
+    env: {
+      PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
+      GITHUB_OUTPUT: output,
+      STACK: 'stacks/app',
+      RUN_ID: '00000000-0000-4000-8000-000000000001',
+      SERVER_URL: 'https://stackorder.invalid',
+      PLAN_FILE: join(dir, 'plan.tfplan'),
+      SIGNAL_LOG: signalLog,
+      READY_FILE: readyFile,
+    },
+  };
+}
+
+async function waitFor(condition: () => boolean, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) {
+      throw new Error(`condition not met within ${String(timeoutMs)}ms`);
+    }
+    await new Promise((done) => setTimeout(done, 20));
+  }
+}
+
+function startStep(fixture: StepFixture): ChildProcess {
+  return spawn('bash', ['--noprofile', '--norc', '-eo', 'pipefail', fixture.script], {
+    env: fixture.env,
+    stdio: 'ignore',
+    detached: true,
+  });
+}
+
+function stopStep(child: ChildProcess | undefined): void {
+  if (child?.pid === undefined) {
+    return;
+  }
+  try {
+    process.kill(-child.pid, 'SIGKILL');
+  } catch {
+    return;
+  }
+}
+
+describe.skipIf(!posixSignals)('cancelling a composite action step', () => {
+  for (const [action, signal, wantStatus] of [
+    ['plan', 'INT', 130],
+    ['apply', 'INT', 130],
+    ['drift', 'TERM', 143],
+  ] as const) {
+    it(`${action} passes the runner's SIGINT on to the CLI and waits for it to finish`, async () => {
+      const fixture = stepFixture(action, signalStub);
+      let child: ChildProcess | undefined;
+      try {
+        const step = startStep(fixture);
+        child = step;
+        const exited = new Promise<number | null>((done) => step.on('exit', (code) => done(code)));
+        await waitFor(() => existsSync(fixture.readyFile), 5000);
+        step.kill('SIGINT');
+        const code = await exited;
+        expect(readFileSync(fixture.signalLog, 'utf8')).toBe(`${signal}\ndone\n`);
+        expect(code).toBe(wantStatus);
+        if (action === 'drift') {
+          expect(readFileSync(fixture.output, 'utf8')).toBe(`exit-code=${String(wantStatus)}\n`);
+        }
+      } finally {
+        stopStep(child);
+        rmSync(fixture.dir, { recursive: true, force: true });
+      }
+    }, 10000);
+  }
+});
+
+const oneSignalStub = `#!/usr/bin/env bash
+trap 'echo TERM >> "$SIGNAL_LOG"; caught=1' TERM
+: > "$READY_FILE"
+for _ in $(seq 1 50); do [ -z "\${caught:-}" ] || break; sleep 0.1; done
+if [ -z "\${caught:-}" ]; then echo none >> "$SIGNAL_LOG"; exit 0; fi
+sleep 1
+echo done >> "$SIGNAL_LOG"
+exit 143
+`;
+
+const twoSignalStub = `#!/usr/bin/env bash
+trap 'echo TERM >> "$SIGNAL_LOG"; caught=$((\${caught:-0} + 1))' TERM
+: > "$READY_FILE"
+for _ in $(seq 1 50); do [ "\${caught:-0}" -lt 2 ] || break; sleep 0.1; done
+echo done >> "$SIGNAL_LOG"
+exit 143
+`;
+
+describe.skipIf(!posixSignals)('cancelling the drift step through the runner escalation', () => {
+  it('forwards the SIGTERM that follows the SIGINT and still waits for the CLI', async () => {
+    const fixture = stepFixture('drift', twoSignalStub);
+    let child: ChildProcess | undefined;
+    try {
+      const step = startStep(fixture);
+      child = step;
+      const exited = new Promise<number | null>((done) => step.on('exit', (code) => done(code)));
+      await waitFor(() => existsSync(fixture.readyFile), 5000);
+      step.kill('SIGINT');
+      await waitFor(() => existsSync(fixture.signalLog) && readFileSync(fixture.signalLog, 'utf8') !== '', 5000);
+      step.kill('SIGTERM');
+      const code = await exited;
+      expect(readFileSync(fixture.signalLog, 'utf8')).toBe('TERM\nTERM\ndone\n');
+      expect(code).toBe(143);
+      expect(readFileSync(fixture.output, 'utf8')).toBe('exit-code=143\n');
+    } finally {
+      stopStep(child);
+      rmSync(fixture.dir, { recursive: true, force: true });
+    }
+  }, 10000);
+});
+
+describe.skipIf(!posixSignals)('cancelling the drift step as it starts the CLI', () => {
+  it('forwards a signal that arrives before the CLI pid is known', async () => {
+    const fixture = stepFixture('drift', oneSignalStub);
+    const script = readFileSync(fixture.script, 'utf8');
+    const launch = '&\npid=$!\n';
+    if (!script.includes(launch)) {
+      throw new Error('drift step no longer assigns pid right after starting the CLI');
+    }
+    writeFileSync(
+      fixture.script,
+      script.replace(launch, () => '&\nuntil [ -e "$READY_FILE" ]; do sleep 0.05; done\nkill -TERM $$\npid=$!\n'),
+    );
+    let child: ChildProcess | undefined;
+    try {
+      const step = startStep(fixture);
+      child = step;
+      const code = await new Promise<number | null>((done) => step.on('exit', (status) => done(status)));
+      expect(readFileSync(fixture.signalLog, 'utf8')).toBe('TERM\ndone\n');
+      expect(code).toBe(143);
+      expect(readFileSync(fixture.output, 'utf8')).toBe('exit-code=143\n');
+    } finally {
+      stopStep(child);
+      rmSync(fixture.dir, { recursive: true, force: true });
+    }
+  }, 10000);
+});
+
+describe('drift exit codes', () => {
+  const stub = `#!/usr/bin/env bash
+exit "$STUB_EXIT"
+`;
+  for (const [stubExit, wantStatus] of [[0, 0], [1, 1], [2, 0], [3, 3]] as const) {
+    it(`maps stackorder exit code ${String(stubExit)} to step status ${String(wantStatus)}`, () => {
+      const fixture = stepFixture('drift', stub);
+      try {
+        const result = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', fixture.script], {
+          env: { ...fixture.env, STUB_EXIT: String(stubExit) },
+          encoding: 'utf8',
+        });
+        expect(result.status).toBe(wantStatus);
+        expect(readFileSync(fixture.output, 'utf8')).toBe(`exit-code=${String(stubExit)}\n`);
+      } finally {
+        rmSync(fixture.dir, { recursive: true, force: true });
+      }
+    });
+  }
 });
