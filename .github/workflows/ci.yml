@@ -117,6 +117,25 @@ jobs:
           run-id: ${{ steps.resolve.outputs.run-id }}
           server-url: ${{ env.SERVER_URL }}
           retention-days: "1"
+      - id: plan-legacy
+        uses: ./plan
+        env:
+          STUB_PLAN_FILES: "false"
+        with:
+          stack: stacks/legacy
+          run-id: ${{ steps.resolve.outputs.run-id }}
+          server-url: ${{ env.SERVER_URL }}
+          retention-days: "1"
+      - id: plan-archive-only
+        uses: ./plan
+        continue-on-error: true
+        env:
+          STUB_PLAN_FILES: only
+        with:
+          stack: stacks/archive-only
+          run-id: ${{ steps.resolve.outputs.run-id }}
+          server-url: ${{ env.SERVER_URL }}
+          retention-days: "1"
       - name: Remove the local plan so apply must download it
         run: rm -rf .stackorder/plans
       - id: apply
@@ -127,6 +146,16 @@ jobs:
           server-url: ${{ env.SERVER_URL }}
           plan-run-id: ${{ github.run_id }}
           artifact: ${{ steps.plan.outputs.artifact }}
+      - id: apply-legacy
+        uses: ./apply
+        env:
+          STUB_PLAN_FILES: "false"
+        with:
+          stack: stacks/legacy
+          run-id: ${{ steps.resolve.outputs.run-id }}
+          server-url: ${{ env.SERVER_URL }}
+          plan-run-id: ${{ github.run_id }}
+          artifact: ${{ steps.plan-legacy.outputs.artifact }}
       - id: drift
         uses: ./drift
         with:
@@ -139,6 +168,9 @@ jobs:
           UNCONFIRMED: ${{ steps.resolve.outputs.unconfirmed }}
           HAS_CHANGES: ${{ steps.plan.outputs.has-changes }}
           ARTIFACT: ${{ steps.plan.outputs.artifact }}
+          PLAN_FILES: ${{ steps.plan.outputs.plan-files }}
+          LEGACY_PLAN_FILES: ${{ steps.plan-legacy.outputs.plan-files }}
+          ARCHIVE_ONLY_OUTCOME: ${{ steps.plan-archive-only.outcome }}
           APPLY_SUMMARY: ${{ steps.apply.outputs.summary }}
           DRIFTED: ${{ steps.drift.outputs.drifted }}
           DRIFT_EXIT: ${{ steps.drift.outputs.exit-code }}
@@ -151,6 +183,10 @@ jobs:
           test "$UNCONFIRMED" = false
           test "$HAS_CHANGES" = true
           test "$ARTIFACT" = "stackorder-plan-stacks-app-blue-092f7811-$GITHUB_SHA"
+          test "$PLAN_FILES" = "$plans/$ARTIFACT.tgz"
+          test -z "$LEGACY_PLAN_FILES"
+          test -f "$plans/$ARTIFACT.tgz"
+          test "$ARCHIVE_ONLY_OUTCOME" = failure
           test "$(jq -r .adds <<<"$APPLY_SUMMARY")" = 1
           test "$DRIFTED" = true
           test "$DRIFT_EXIT" = 2
